@@ -54,11 +54,21 @@ Read from the live sources before writing. Where the original brief and the docs
 
 The precedent: commit `8eba4f2` was this exact class of bug against Ollama. Every fake-provider gate stayed green while real triage failed 100% of the time, because the fake never compiles a schema. Here, `format: uuid` alone would 400 the triage request, and `maxLength` on `rationale` may 400 every judge call (discrepancy 1).
 
+**`inference-docs.cerebras.ai/support/error`** and **`/support/rate-limits`** (checked 2026-11-30, no page dates given):
+
+- Status codes map to named error types: 400 BadRequestError, 401 AuthenticationError, 402 PaymentRequired, 403 PermissionDeniedError, 404 NotFoundError, 408 (timeout), 413 ContentTooLarge, 422 UnprocessableEntityError, 429 RateLimitError, 500 InternalServerError, 503 ServiceUnavailable.
+- Cerebras's own SDK — which this spec does not use, per the module's httpx-only rule — retries connection errors, 408, 429 and ≥500, twice by default (three attempts total), and applies the same policy to its own 1-minute client timeout. Everything else (400/401/402/403/404/413/422) is not retried by their own client, because it is a permanent failure rather than a transient one.
+- Rate limiting is a dual-bucket model (separate uncached-token and total-token limits per org); a 429 body names which bucket tripped. The error-codes page does **not** document `Retry-After` or `X-RateLimit-*` header names or guarantee their presence. A secondary (non-Cerebras) source claims such headers exist; that is unconfirmed against the primary doc, so the design below does not depend on them being sent.
+- No backoff shape (initial delay, multiplier, cap, jitter) is documented anywhere in Cerebras's docs. That part is this spec's own design (decision 11), not a vendor recommendation.
+
+This matters independently of everything else in this spec: today, `judge.py:_complete` makes exactly one call and swallows any failure as an unjudged ticket (G5.4's "a judge outage must not fail the batch"). With rate limits undocumented and a 20-call batch as the normal workload, a transient 429 or dropped connection currently reads identically to a real schema break — which is exactly the ambiguity G11.8(a) exists to resolve. Decision 11 and gate G11.9 close that gap.
+
 ## Scope (in)
 
 ### 1. A Cerebras provider class
 - `CerebrasProvider` in `backend/app/llm/provider.py`, beside the others. It uses httpx and no SDK (the module's existing rule), with base URL `https://api.cerebras.ai/v1` and `/chat/completions` in OpenAI-compatible shape.
 - `complete_structured()` sends `response_format: {type: json_schema, json_schema: {name, schema, strict: true}}`, temperature 0 and a fixed `seed` (supported per the model listing).
+- **Retry/backoff is provider-internal** (decision 11, G11.9). `CerebrasProvider` retries the same class of failure Cerebras's own SDK retries — connection-level `httpx.TransportError`, and HTTP 408/429/500/502/503/504 — up to 3 attempts total (matching their SDK default), with exponential backoff (1s, then 2s, capped at 8s) plus jitter so concurrent calls inside one eval batch don't retry in lockstep against the same token-bucket refill tick. 400/401/402/403/404/413/422 are **not** retried: each is permanent, and retrying one only burns an attempt and a backoff sleep on something that cannot succeed — and would blunt G11.8(a)'s "zero swallowed judge failures" assertion, which exists specifically to catch a real schema 400. Classification and backoff live entirely inside the provider method that makes the HTTP call; on eventual success it returns a normal `StructuredCompletion`, and on exhaustion it raises the underlying exception. Both outcomes are exactly what `judge.py`'s existing `except Exception: return None` and `graph.py`'s separate, unrelated transport retry already expect, so neither caller changes.
 - `embed()` raises a typed error without making a network call. Silently returning nothing would surface as an empty retrieval much later; raising surfaces it at the call site.
 - Usage → `StructuredCompletion(tokens_in, tokens_out, model)`. `gpt-oss-120b` is a reasoning model. The implementation must verify that (a) the JSON answer arrives in `message.content` and not in a separate reasoning field, and (b) reasoning tokens are counted in `completion_tokens`, so the cost estimate covers them. Both are assumptions until measured.
 
@@ -111,6 +121,7 @@ The precedent: commit `8eba4f2` was this exact class of bug against Ollama. Ever
 - `qwen-3.8-27b` vision, and the dedicated/trial models the docs also list (`gemma-4-31b`, `kimi-k2.7-code`).
 - Modelling account credits or spend caps in code.
 - Any model writing labels (see the G1.5 assessment).
+- **Retrying inside `judge.py` or `graph.py`.** The retry this spec adds is Cerebras-specific and lives inside `CerebrasProvider` (decision 11). `graph.py`'s existing `_complete_with_retry` (linear backoff, retries any exception, 2 attempts) is untouched — it was designed for Ollama/OpenAI transport flakiness, not Cerebras's documented rate-limit shape, and generalising it is a separate change with no evidence behind it yet.
 
 ## Gates & checks
 
@@ -147,15 +158,23 @@ Every gate names how it fails, and each fails against the code as it stands toda
   - gitleaks green.
   - Run once with a planted reference to prove it fails, as G10.2 did for the isolation guard.
 - **G11.8 Real-model judge (opt-in, code owner only).** `PHASE11_RUN_CEREBRAS=1 PHASE11_REQUIRE_LIVE=1`, against a stack with `JUDGE_PROVIDER=cerebras JUDGE_MODEL=gpt-oss-120b`:
-  - (a) A batch over the 20 seeds completes with `judged_tickets` equal to the number of results carrying a non-empty `recommended_resolution`. Zero swallowed judge failures is the assertion that catches a schema 400, which the judge would otherwise absorb into `None`.
+  - (a) A batch over the 20 seeds completes with `judged_tickets` equal to the number of results carrying a non-empty `recommended_resolution`. Zero swallowed judge failures is the assertion that catches a schema 400, which the judge would otherwise absorb into `None`. With G11.9's retry in place, this assertion is checking real breakage rather than rate-limit noise (Risks).
   - (b) Every `llm.judge` audit row reports model `gpt-oss-120b`, non-zero tokens and a non-zero `cost_estimate`. The gate **fails rather than skips** if any row reports `fake:*` or an Ollama tag (the G2.4 pattern).
   - (c) The G5.2 canary passes on this judge: the wrong resolution scores strictly lower on both rubric dimensions.
 
   The result goes into `eval/baseline.md` with date, models and providers. CI skips this gate; it never fakes it (D19 decision 3).
+- **G11.9 Retry/backoff classification (offline, CI).** The network is replaced by a recording transport that returns a scripted status sequence; `asyncio.sleep` is patched so the test runs instantly with no real waiting.
+  - `[429, 429, 200]` succeeds on the third attempt and returns the 200 response's completion.
+  - `[500, 200]` succeeds on the second attempt.
+  - `[400]` raises on the **first** attempt with zero sleeps — proves a permanent failure is not retried. **Guard of the guard:** a classifier that retried 400 by mistake would pass every other gate in this spec and only fail here.
+  - `[429, 429, 429]` raises after exactly 3 attempts, bounded — the loop does not retry forever.
+  - A connection-level `httpx.TransportError` (not an HTTP status, e.g. a dropped connection) is retried the same as 429/5xx.
+
+  *Fails today:* no retry logic exists; `[429, 429, 200]` and `[500, 200]` would raise on the first non-200 response instead of eventually succeeding, and `[400]` would pass this gate vacuously since there is no transport to assert against.
 
 ## Definition of done
 
-- G11.1–G11.7 green in CI on the fake provider. G11.8 run once by the code owner holding the key and recorded in `eval/baseline.md`.
+- G11.1–G11.7 and G11.9 green in CI on the fake provider. G11.8 run once by the code owner holding the key and recorded in `eval/baseline.md`.
 - **Noise floor re-measured:** two batches at an identical configuration with the Cerebras judge, recorded side by side. The local stack proved bit-for-bit repeatability; a hosted judge is not assumed to have it. This is a measurement, not a pass/fail gate, because inventing a tolerance before seeing the data would fit the gate to the result.
 - The `TriageResult` schema's live compile on Cerebras is recorded as **unproven** until triage runs there (decision 4). G11.1 proves it offline against the documented subset, the way G4.1's Auth0 half stays unproven without a tenant.
 - D23 and the D19 decision 1 amendment finalised. README (*LLM provider*), ARCHITECTURE (provider abstraction and measurement lines), `.env.example` and compose updated **in the same PR** (development-loop rule).
@@ -163,10 +182,10 @@ Every gate names how it fails, and each fails against the code as it stands toda
 ## Risks
 
 - **The key is personal and expiring.** Only one code owner can run G11.8 or produce a Cerebras-judged row, the same shape as the open "Auth0 tenant does not exist yet" item. Recorded as an open item. Mitigation: the default judge stays local, so nothing breaks when the credit ends; only the opt-in path goes dark.
-- **Unknown rate limits.** The public listing reports `null`. A 20-call batch is small, but the judge swallows a 429 like any other error. G11.8(a) makes that visible instead of letting it read as a weak batch.
+- **Unknown rate limits.** The public listing reports `null`, and Cerebras's own error-codes page documents no `Retry-After`/`X-RateLimit-*` header guarantee (Verified facts). Mitigation: `CerebrasProvider`'s own retry (decision 11, G11.9) absorbs a transient 429 or 5xx before it ever reaches the judge's swallow, so G11.8(a)'s zero-swallowed-failures assertion is checking real breakage, not rate-limit noise. A rate limit that outlasts all 3 attempts still surfaces as a swallowed failure — that is a genuine signal (the account is throttled harder than a 20-call batch can tolerate) and is deliberately not retried away further.
 - **Hosted determinism.** The three identical local rows set the noise floor at zero. A hosted judge may not reproduce. Deterministic scores are unaffected (triage stays local); judge means may move. Mitigation: temperature 0 plus a seed, and the noise-floor measurement in the definition of done.
 - **Judge scores from different judges are not comparable.** Mixing a `qwen2.5:7b`-judged row with a `gpt-oss-120b`-judged row reads as a change in quality when it is a change of grader. Mitigation: decision 3.
-- **Docs drift.** The strict subset is versioned ("API version 2") and the page has no date. G11.1's checker carries its verification date, so a change shows up as a failing request against a dated contract, not a mystery.
+- **Docs drift.** The strict subset is versioned ("API version 2") and the page has no date. G11.1's checker carries its verification date, so a change shows up as a failing request against a dated contract, not a mystery. The same applies to the retry classification (decision 11): if Cerebras later adds documented `Retry-After` semantics, G11.9's checker is the place that would need updating, not a reason to block this spec now.
 - **Model retirement.** If `gpt-oss-120b` is withdrawn, rows judged on it cannot be reproduced. Mitigation: provenance (§6) records exactly what judged each row.
 - **Data leaves the boundary.** Ticket text and retrieved policy excerpts go to a third party. That is acceptable for fictional Meridian data, but for a real customer it is a procurement question before it is an engineering one. Worth saying out loud in an FDE context; noted in the README.
 - **Verbose reasoning model.** A `rationale` over 1,000 characters fails validation and becomes `None`. Mitigation: the judge prompt states the bound, and G11.8(a) counts failures.
@@ -203,6 +222,7 @@ What it does change is the *cost* of closing G5.5 honestly. Both sides of a vers
 8. **Cost is list price; credits are not modelled** (§7).
 9. **CI stays on the fake provider.** G11.8 is opt-in like G2.4 and G5.2, and every real-model gate drives the stack and never calls Cerebras from `tests/` (G11.7).
 10. **Assessments as above:** G5.5 unchanged; G1.5 by hand, with model input limited to a shortlist under the three rules.
+11. **Retry policy for Cerebras calls: 3 attempts total (matching Cerebras's own SDK default), exponential backoff (1s, then 2s, capped at 8s) with jitter, retrying only connection errors and HTTP 408/429/5xx** (recommended). Classification and backoff live inside `CerebrasProvider` itself, invisible to `judge.py`'s existing swallow-on-exception and to `graph.py`'s separate, unrelated transport retry for triage — neither caller changes. **Alternative:** reuse `graph.py`'s `_complete_with_retry` shape (2 attempts, linear backoff, retries any exception) — rejected, because it would retry a permanent 400 (burning an attempt and a backoff sleep on something that cannot succeed, which is exactly the kind of failure G11.8(a) needs to see fail fast) and it under-retries a 429 relative to Cerebras's own reference client's default.
 
 ## Task plan
 

@@ -216,7 +216,7 @@ The 16-task plan lives in `specs/05-phase4-auth-tenant.md`; tasks 2, 13 and 16 a
 
 Phase 4 is built and merged (PR #10). G4.1–G4.6 pass, all eleven findings across three adversarial rounds are fixed, and CI is green. The Phase 5 spec is **Approved** with seven decisions:
 
-1. **The judge is a second *local* model, not a second prompt.** `qwen2.5:7b` against llama3.1:8b triage — a different family, so different weights and different blind spots, which is the whole point of D5. Config validation refuses a judge equal to the triage model. Keeping it in Ollama preserves D11 (local-first, free) and lets an eval batch run offline; OpenAI remains available for final validation. A different prompt on the same model was rejected outright: that is a model grading its own homework. *(Proposed amendment 2026-10-22, D23 — pending spec 11 review: the local judge stays the default, and a hosted judge on Cerebras `gpt-oss-120b` becomes a supported opt-in via `JUDGE_PROVIDER`. Not a reversal: this decision closed the "different model" deferral and that stays closed. The amendment exists because the adopted judge is weak, not missing.)*
+1. **The judge is a second *local* model, not a second prompt.** `qwen2.5:7b` against llama3.1:8b triage — a different family, so different weights and different blind spots, which is the whole point of D5. Config validation refuses a judge equal to the triage model. Keeping it in Ollama preserves D11 (local-first, free) and lets an eval batch run offline; OpenAI remains available for final validation. A different prompt on the same model was rejected outright: that is a model grading its own homework. *(Amended 2026-11-30 per D23 — approved: the local judge stays the default, and a hosted judge on Cerebras `gpt-oss-120b` becomes a supported opt-in via `JUDGE_PROVIDER`. Not a reversal: this decision closed the "different model" deferral and that stays closed. The amendment exists because the adopted judge is weak, not missing.)*
 2. **Eval mode is a separate compiled graph, not a flag.** `build_graph(eval_mode=True)` produces a graph in which the approval interrupt node *does not exist*, so an eval batch cannot pause. Rejected an `is_eval` boolean checked inside the approval node: the human-in-the-loop would then rest on a flag being false, and a flag that can be set can be set wrongly on a real run. Same reasoning as G3.2, where the rejected→execute edge was removed rather than guarded.
 3. **G5.2's canary pair is a real-model gate, opt-in, like G2.4.** A deliberately-wrong resolution must score below a correct one, which requires actual semantics; the fake provider is deterministic and semantically blind. CI asserts what a fake honestly can — rubric-schema validation and the judge≠triage config check. Building a "judge mode" into the fake was rejected as the exact fiction D18 decision 1 exists to prevent: it would look like proof of judgement while proving only wiring.
 4. **A batch runs as background jobs and is scored as runs settle.** `POST /api/eval/run` returns a batch id immediately; the runs go through the existing arq path, so eval exercises the real execution machinery rather than a parallel one. G5.4 (a batch completes even when individual runs fail) falls out of this rather than needing special handling. A synchronous endpoint would hold an HTTP connection for minutes and let one hung run kill the batch.
@@ -304,9 +304,10 @@ Gates bind to `data-testid` attributes registered in `frontend/src/testids.ts`, 
 
 ---
 
-## Open items (as of 2026-10-22)
+## Open items (as of 2026-11-30)
 
-- **Spec 11 (Cerebras provider) awaits review** — `specs/11-cerebras-provider.md`, D23. Ten decisions to confirm; the task plan follows approval.
+- ~~**Spec 11 (Cerebras provider) awaits review**~~ **Resolved** as D23 below, approved 2026-11-30. All eleven decisions confirmed as the spec recommends; the task plan is now in `specs/11-cerebras-provider.md`.
+- **Build spec 11** on a new branch: task plan in `specs/11-cerebras-provider.md`, Claude primary, Codex on the test-generation and adversarial-review tasks per CLAUDE.md's division of labor. G11.8 (the real-model judge gate) stays opt-in, run once by the code owner holding the Cerebras key, never in CI.
 - **The D5 family check fails open across provider naming conventions** (spec 11 §5, G11.4). Measured against the current validator: `gpt-oss:120b`/`gpt-oss-120b` (same weights), `gpt-oss:20b`/`gpt-oss-120b` and `qwen3:8b`/`qwen-3.8-27b` are all accepted. No configuration in use today trips it, since the default `llama3.1:8b`/`qwen2.5:7b` pair is genuinely separate. But it is a live defect in a guarantee this file claims, not a Cerebras feature, and it stays open until spec 11's fix lands.
 - **Only one code owner can exercise the Cerebras path.** The key is on a personal account with expiring credits, so G11.8 and any Cerebras-judged baseline row can be produced by one person only, and goes dark when the credit ends. This has the same shape as the Auth0 tenant item below. Recorded so the asymmetry is known in advance rather than discovered in review. It is also why spec 11 keeps the local judge as the default.
 - **G1.5 and G5.5 are unchanged by spec 11** (its assessment section). A model swap is not an `agent_version` change, and no model may write the answer key. G1.5 is still a human reading 20 tickets, starting with EVAL-012 and EVAL-019.
@@ -353,9 +354,9 @@ Seven findings, each with a failing browser probe. All seven were real and are f
 
 ---
 
-## D23 — Cerebras Inference as a hosted judge provider (proposed, 2026-10-22)
+## D23 — Cerebras Inference as a hosted judge provider (approved, 2026-11-30)
 
-**Status: proposed — pending code-owner review of `specs/11-cerebras-provider.md`.** Nothing here is decided until that spec is approved. The entry exists now so the reasoning sits next to the decision it would amend (D19 decision 1), not only inside a draft spec.
+**Status: approved, 2026-11-30.** All eleven decisions in `specs/11-cerebras-provider.md` are confirmed as the spec recommends. The entry was drafted 2026-10-22 so the reasoning would sit next to the decision it amends (D19 decision 1), not only inside a draft spec; it is recorded here as decided now that review is complete.
 
 A code owner has Cerebras Inference credits on a personal account. Cerebras is an OpenAI-compatible hosted API serving `gpt-oss-120b` and `qwen-3.8-27b` with strict, constrained JSON-schema output. It has **no embeddings endpoint**, and that one fact shapes most of what follows.
 
@@ -370,6 +371,7 @@ What the spec proposes, in brief:
 5. **Provenance:** `eval_batches.judge_provider`, backfilled from `llm_provider`. That backfill is a fact, not a guess like 0008's `"unknown"`: until now the judge could only use the global provider.
 6. **Cost at list price, credits not modelled.** A free credit is exactly when a silently-zero estimate stops being noticed.
 7. **CI stays on the fake provider.** The real-model gate is opt-in like G2.4 and G5.2, and drives the stack rather than calling Cerebras from `tests/`, so the development-time world never holds the key.
+8. **Retry/backoff is provider-internal** (decision 11, added 2026-11-30). The judge path has no retry today — a single failed call is swallowed as an unjudged ticket (G5.4) — and Cerebras's own rate limits are undocumented, so a transient 429 or dropped connection currently reads identically to a real schema break. `CerebrasProvider` retries connection errors and HTTP 408/429/5xx up to 3 attempts (matching Cerebras's own SDK default) with exponential backoff and jitter; permanent errors (400/401/402/403/404/413/422) are not retried, so a schema break still fails fast for G11.8(a) to catch.
 
 **On the two blocking open items:** a cheap judge does not move G5.5, because a model swap is configuration, not an `agent_version`. It does make the honest fix cheaper: re-running the `triage-v1` side under the same judge as a future `triage-v2`. It does not unblock G1.5 either. A large model's disagreements may at most *order* a human review that still covers all 20 labels. The model never writes a label, and the model that informed the labels must never be the triage model scored against them.
 

@@ -1,6 +1,6 @@
 # Spec: Cerebras Inference as an LLM Provider
 
-**Status:** Draft — awaiting review
+**Status:** Approved, 2026-11-30 — all eleven decisions confirmed as recommended; see DECISIONS.md D23
 **Owner:** FlowForge Code Owners
 **Depends on:** 06-phase5-eval-observability.md (approved + built), 10-codex-integration.md
 **Feeds:** 08-phase7-ship.md (§1, the demo LLM choice)
@@ -226,4 +226,19 @@ What it does change is the *cost* of closing G5.5 honestly. Both sides of a vers
 
 ## Task plan
 
-*(Filled after spec approval — review gate.)*
+Claude is primary implementation throughout (CLAUDE.md division of labor); Codex owns test-generation-from-spec and the final adversarial review, consistent with its lane in specs 05–07. Each task lands as its own atomic commit, diff shown before commit, per CLAUDE.md step 5. G11.8 is not a task here — it is run once, manually, by the code owner holding the Cerebras key, after task 11 lands.
+
+1. **`_cerebras_strict_schema()` transform** in `backend/app/llm/provider.py` (decision 5, §2): strips `format`/`pattern`/`minLength`/`maxLength`/`minItems`/`maxItems` at every depth, forces `additionalProperties: false` on every object, composes with the existing `_strict_schema`, and raises on `oneOf`/`allOf`/`not`/`nullable`/a recursive `$ref` rather than dropping them. *(Claude)*
+2. **G11.1 test suite** for the transform: both schemas' strict-mode compliance (keyword/budget/depth), the "guard of the guard" (the raw `TriageResult` schema must be rejected and name `chunk_id.format`), and proof the domain limits still apply post-transform (2,001-char `summary`, non-UUID `chunk_id` still rejected). *(Codex — test generation from spec acceptance criteria)*
+3. **`CerebrasProvider` class**: httpx-only, OpenAI-compatible `/chat/completions`, `complete`/`complete_structured` using task 1's transform, `embed()` raising a typed error with zero network calls, usage mapped to `StructuredCompletion` (verifying reasoning tokens land in `completion_tokens` and the JSON answer is in `message.content`, per §1's open assumptions). *(Claude)*
+4. **Retry/backoff inside `CerebrasProvider`** (decision 11, §1): classify connection-level `httpx.TransportError` and HTTP 408/429/500/502/503/504 as retryable, 3 attempts total, exponential backoff (1s → 2s, capped 8s) with jitter; 400/401/402/403/404/413/422 raise immediately. *(Claude)*
+5. **G11.9 test suite** for retry/backoff: recording transport + patched `asyncio.sleep`, the four scripted sequences (`[429,429,200]`, `[500,200]`, `[400]` fails fast with zero sleeps, `[429,429,429]` bounded at 3 attempts) plus the `TransportError`-is-retryable case. *(Codex)*
+6. **Factory + settings wiring** (§3, §4): `provider=` param on `get_provider()`; `JUDGE_PROVIDER` setting inheriting `LLM_PROVIDER`; load-time refusal for a blank Cerebras key and for `LLM_PROVIDER=cerebras` (naming the embedding-split deferral); `judge.py:69` updated to pass `provider=settings.judge_provider`. *(Claude)*
+7. **G11.2 + G11.3 test suites**: judge-only routing to Cerebras via a recording transport (triage/ingestion/retrieval stay on the base provider; `embed()` makes zero requests); `Settings` construction-time refusal cases (unset/blank/whitespace key, `LLM_PROVIDER=cerebras`, `JUDGE_PROVIDER=fake` in prod); `.env.example` blank entries. *(Codex)*
+8. **D5 family check replacement** (decision 6B, §5): lineage table in `config.py` (`llama`, `qwen`, `gpt-oss`, `gemma`, …) replacing `_model_family`'s `:tag`-cutting, refusing unknown names at load. *(Claude)*
+9. **G11.4 test table**: the refused pairs (`gpt-oss:20b`/`gpt-oss-120b`, `gpt-oss:120b`/`gpt-oss-120b`, `qwen3:8b`/`qwen-3.8-27b`, `llama3.1:8b`/`llama3.1:70b`) and accepted pairs (`llama3.1:8b`/`qwen2.5:7b`, `llama3.1:8b`/`gpt-oss-120b`) from §5, plus an unlisted-name refusal. *(Codex)*
+10. **Migration 0009 + provenance** (decision 7, §6): `eval_batches.judge_provider` column, backfilled from `llm_provider`; exposed on `GET /api/eval/batches[/{id}]` and `GET /api/config/agent`; `eval/baseline.md` Models-column convention documented. Includes G11.5 (migration up/down/up cycle + the differing-provider assertion). *(Claude)*
+11. **Cost table, config/env, and docs closure** (decision 8, §7, §4; Definition of done): `gpt-oss-120b`/`qwen-3.8-27b` pricing + `PRICING_AS_OF`; `.env.example` and `infra/docker-compose.yml` blank `CEREBRAS_API_KEY`/`JUDGE_PROVIDER` passthrough; `check_runtime_isolation.py` needle update (G11.7); G11.6 cost assertions; README *LLM provider* section and ARCHITECTURE's provider-abstraction/measurement lines updated in the same commit. *(Claude)*
+12. **Adversarial diff review**: Codex reads the full diff cold against every gate in this spec (G11.1–G11.7, G11.9), the same pattern as specs 05–07's closing task. Findings get their own fix commits before this task is considered done. *(Codex)*
+
+After task 12 lands and CI is green on G11.1–G11.7 and G11.9: the code owner runs G11.8 once against a live Cerebras key, records the result in `eval/baseline.md`, and performs the noise-floor re-measurement named in Definition of done. That step is manual by design (decision 9 / G11.7's isolation rule) and is not part of the committed task sequence.
